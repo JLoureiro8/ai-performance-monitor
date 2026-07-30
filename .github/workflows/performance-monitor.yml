@@ -1,0 +1,228 @@
+name: ⚡ AI Performance Monitor
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened]
+
+  # Allow manual runs against any branch
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: "Override target URL (skips local service startup)"
+        required: false
+        default: ""
+
+jobs:
+  performance-monitor:
+    name: Run Performance Analysis
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write  # Needed to post PR comments
+      contents: read
+      actions: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history needed for git diff
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Node dependencies
+        run: npm install @anthropic-ai/sdk
+        working-directory: /tmp
+
+      - name: Install k6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring \
+            --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
+            --keyserver hkp://keyserver.ubuntu.com:80 \
+            --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+
+      - name: Get git diff for AI analysis
+        id: diff
+        run: |
+          # Get the diff between PR branch and main
+          git fetch origin main
+          DIFF=$(git diff origin/main...HEAD -- '*.cs' '*.ts' '*.js' '*.py' '*.go' '*.java' '*.rb' | head -c 15000)
+          echo "diff<<EOF" >> $GITHUB_OUTPUT
+          echo "$DIFF" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Scan endpoints
+        id: scan
+        run: node $GITHUB_WORKSPACE/.github/scripts/scan-endpoints.js
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          REPO_NAME: ${{ github.repository }}
+
+      # ── Option A: Use provided/secret target URL ───────────────────────────
+      - name: Set target URL (Option A — external service)
+        id: target
+        run: |
+          URL="${{ inputs.target_url || secrets.PERF_TARGET_URL }}"
+          if [ -n "$URL" ]; then
+            echo "mode=external" >> $GITHUB_OUTPUT
+            echo "url=$URL" >> $GITHUB_OUTPUT
+            echo "✅ Using external target: $URL"
+          else
+            echo "mode=local" >> $GITHUB_OUTPUT
+            echo "url=http://localhost:5000" >> $GITHUB_OUTPUT
+            echo "⚠️  No PERF_TARGET_URL secret — will attempt local startup (Option B)"
+          fi
+
+      # ── Option B: Try to spin up the service locally ───────────────────────
+      - name: Start service locally (Option B — .NET)
+        if: steps.target.outputs.mode == 'local'
+        id: local_service
+        continue-on-error: true  # Don't fail the whole job if startup fails
+        run: |
+          # Detect project type and start accordingly
+          if find . -name "*.csproj" | head -1 | grep -q .; then
+            echo "Detected .NET project"
+            CSPROJ=$(find . -name "*.csproj" | head -1)
+            PROJ_DIR=$(dirname "$CSPROJ")
+            cd "$PROJ_DIR"
+            # Start in background, capture PID
+            ASPNETCORE_URLS="http://localhost:5000" dotnet run --no-launch-profile &
+            echo $! > /tmp/service.pid
+          elif [ -f "package.json" ]; then
+            echo "Detected Node.js project"
+            npm install
+            PORT=5000 npm start &
+            echo $! > /tmp/service.pid
+          elif find . -name "requirements.txt" | head -1 | grep -q .; then
+            echo "Detected Python project"
+            pip install -r requirements.txt --break-system-packages
+            PORT=5000 python -m uvicorn main:app --port 5000 &
+            echo $! > /tmp/service.pid
+          else
+            echo "Could not detect project type for local startup"
+            exit 1
+          fi
+
+          # Wait for service to be ready (max 60s)
+          echo "Waiting for service to start..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:5000/health > /dev/null 2>&1 || \
+               curl -sf http://localhost:5000 > /dev/null 2>&1; then
+              echo "✅ Service is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "⚠️  Service did not respond in time"
+          exit 1
+
+      - name: Warn if local startup failed
+        if: steps.target.outputs.mode == 'local' && steps.local_service.outcome == 'failure'
+        run: |
+          echo "::warning::Local service startup failed. Performance tests will be skipped."
+          echo "::warning::Add a PERF_TARGET_URL secret pointing to a staging environment for full testing."
+
+      # ── Download baseline from previous run ───────────────────────────────
+      - name: Download baseline artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true  # First run won't have a baseline
+        with:
+          name: performance-baseline
+          path: /tmp/baseline
+
+      # ── Run k6 load tests ─────────────────────────────────────────────────
+      - name: Run performance tests
+        id: perf
+        if: |
+          steps.target.outputs.mode == 'external' ||
+          steps.local_service.outcome == 'success'
+        run: node $GITHUB_WORKSPACE/.github/scripts/run-performance-tests.js
+        env:
+          TARGET_URL: ${{ steps.target.outputs.url }}
+          ENDPOINTS_PAYLOAD: ${{ steps.scan.outputs.endpoints_payload }}
+          BASELINE_PATH: /tmp/baseline/baseline.json
+          RESULTS_PATH: /tmp/perf-results.json
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+
+      # ── Claude analysis ───────────────────────────────────────────────────
+      - name: Generate AI performance report
+        id: report
+        run: node $GITHUB_WORKSPACE/.github/scripts/generate-perf-report.js
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPO_NAME: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GIT_DIFF: ${{ steps.diff.outputs.diff }}
+          ENDPOINTS_PAYLOAD: ${{ steps.scan.outputs.endpoints_payload }}
+          PERF_RESULTS: ${{ steps.perf.outputs.results || '' }}
+          BASELINE_EXISTS: ${{ steps.perf.outputs.baseline_exists || 'false' }}
+          TESTS_RAN: ${{ steps.perf.outcome == 'success' && 'true' || 'false' }}
+
+      # ── Post PR comment ───────────────────────────────────────────────────
+      - name: Post report as PR comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const report = process.env.PERF_REPORT;
+            const marker = '<!-- ai-performance-monitor -->';
+
+            // Find existing comment to update instead of spamming new ones
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find(c => c.body.includes(marker));
+            const body = `${marker}\n${report}`;
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+        env:
+          PERF_REPORT: ${{ steps.report.outputs.report }}
+
+      # ── Save new baseline (only on main branch pushes, not PRs) ──────────
+      - name: Save performance baseline
+        if: github.ref == 'refs/heads/main' && steps.perf.outcome == 'success'
+        run: |
+          mkdir -p /tmp/new-baseline
+          cp /tmp/perf-results.json /tmp/new-baseline/baseline.json
+
+      - name: Upload baseline artifact
+        if: github.ref == 'refs/heads/main' && steps.perf.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-baseline
+          path: /tmp/new-baseline/baseline.json
+          retention-days: 90
+
+      # ── Cleanup local service ─────────────────────────────────────────────
+      - name: Stop local service
+        if: always() && steps.target.outputs.mode == 'local'
+        run: |
+          if [ -f /tmp/service.pid ]; then
+            kill $(cat /tmp/service.pid) 2>/dev/null || true
+          fi
